@@ -979,13 +979,133 @@ The remaining comparisons were not statistically significant at any horizon. The
 Overall, the strongest statistical evidence suggests the gap AR changing-mean model outperforms the conventional AR($p$) model at horizons $h=4$ and $h=8$. The fixed-persistence gap model also outperformed both forecast combinations at $h=4$. The absence of significant differences in most comparisons suggests we should be cautious when interpreting the observed RMSE rankings as evidence of statistically superior forecasting performance.
 
 ## Model selection (Stage 3: Step 6)
+```{r selection}
+simplicity <- c(
+  "Random walk" = 1, "Four-quarter average" = 1, "Fixed-persistence gap" = 1,
+  "Selected AR(p)" = 2, "Direct AR" = 2, "Gap AR" = 2, "Local-level state-space" = 2,
+  "Direct Phillips-curve" = 3, "VAR" = 3,
+  "Equal-weight combination" = 4, "Inverse-RMSE combination" = 5)
+simplicity_label <- c("Fixed or no parameters", "Estimated, univariate",
+                      "Estimated, multivariate", "Equal weights", "Estimated weights")
 
+scores <- accuracy_results11 |>
+  select(model, h, Relative_RMSE) |>
+  pivot_wider(names_from = h, values_from = Relative_RMSE, names_prefix = "h") |>
+  mutate(Score = (h1 + h4 + h8) / 3, Simplicity = simplicity[model]) |>
+  arrange(Score)
 
+selected <- scores |>
+  filter(Score - min(Score) < 0.01) |>
+  arrange(Simplicity, Score) |>
+  slice(1) |>
+  pull(model)
+```
 
+The score averages each model's relative RMSE at $h=1$, $h=4$, and $h=8$, using the same 80, 77, and 73 targets through 2019Q4 as Step 4. Section 7 reports the scores for all eleven forecasts. The code computes the score from `accuracy_results11`, treats every model within 0.01 of the lowest score as tied with it, and picks the simplest tied model using the order in @tbl-kc-simplicity.
+
+```{r tbl-kc-simplicity}
+#| tbl-cap: "Simplicity order used for the 0.01 tie rule, from simplest (1) to most complex (5)."
+#| tbl-pos: "H"
+tibble(Order = 1:5, Class = simplicity_label,
+       Models = sapply(1:5, function(k) paste(names(simplicity)[simplicity == k], collapse = ", "))) |>
+  kable(booktabs = TRUE)
+```
+
+No other model is within 0.01 of the lowest score, so the tie rule isn't needed. The selected model is the fixed-persistence gap, with a score of 0.9444 against 0.9774 for the gap AR. Its relative RMSE is 0.988, 0.933, and 0.912 at the three horizons, the lowest of any model at each one. However, its DM–HLN tests against the benchmark aren't significant at any horizon, so this choice reflects the best historical accuracy, not a proven improvement over the benchmark.
 
 ## Post-2020 evaluation and monitoring (Stage 3: Step 7)
+```{r monitoring}
+hist_data <- add_local_mean(tsibble::filter_index(quarterly_data, ~ "2019 Q4"))
+pre_errors <- (hist_data$Inflation - (lag(hist_data$tau) + 0.46 * lag(hist_data$gap)))[-1]
+limits <- mean(pre_errors) + c(LCL = -3, CL = 0, UCL = 3) * sd(pre_errors)
+
+first <- which(quarterly_data$Quarter == tsibble::yearquarter("2019 Q4"))
+post <- bind_rows(lapply(first:(nrow(quarterly_data) - 1), function(i) {
+  tibble(origin = quarterly_data$Quarter[i], target = quarterly_data$Quarter[i + 1],
+         forecast = models9[[selected]](quarterly_data[seq_len(i), ], 1))
+})) |>
+  attach_actuals(quarterly_data)
+```
+
+Monitoring checks whether the fixed-persistence gap model kept performing after 2019Q4. The model is fixed at its 2019Q4 specification, and since its smoothing weight (0.05) and persistence (0.46) were never estimated, there's nothing to fit. The local mean still updates each quarter as new inflation comes in, since it's part of how the forecast is built, not a parameter.
+
+The historical one-step fitted errors are $e_t=\pi_t-(\tau_{t-1}+0.46\,g_{t-1})$ for 1960Q2–2019Q4, which gives 239 errors. Their mean and standard deviation set the limits,
+
+$$
+CL=\bar e_{pre}=0.092,
+\qquad
+LCL=\bar e_{pre}-3s_{e,pre}=-7.36,
+\qquad
+UCL=\bar e_{pre}+3s_{e,pre}=7.55,
+$$
+
+with $s_{e,pre}=$ 2.486. Since nothing is estimated, the fitted errors for 2000Q1–2019Q4 are exactly the expanding-window $h=1$ errors from Step 4.
+
+At each origin from 2019Q4 to the second-to-last available quarter, the model forecasts the next quarter using only data through that origin. This gives 27 one-step forecasts for 2020Q1–2026Q3.
+
+```{r tbl-kc-post-acc}
+#| tbl-cap: "One-step forecast accuracy of the selected model, historical period and post-2020 period."
+#| tbl-pos: "H"
+bind_rows(
+  forecast_results11 |> filter(model == selected, h == 1) |> mutate(Period = "2000Q1–2019Q4"),
+  post |> mutate(Period = "2020Q1–2026Q3")) |>
+  group_by(Period) |>
+  summarise(n = n(), RMSE = sqrt(mean(error^2)), MAE = mean(abs(error)),
+            `Mean error` = mean(error), `Error SD` = sd(error)) |>
+  kable(digits = 3, booktabs = TRUE)
+```
 
 
+```{r fig-kc-monitor-fc}
+#| fig-cap: "Actual inflation and the selected model's one-step forecasts, 2020Q1 onward. Each forecast uses only data through the previous quarter."
+#| fig-pos: "H"
+#| fig-height: 3.2
+post |>
+  select(target, Actual = actual, Forecast = forecast) |>
+  pivot_longer(-target, names_to = "series") |>
+  ggplot(aes(as.Date(target), value, colour = series, linetype = series)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_line() +
+  geom_point(size = 1.2) +
+  scale_colour_manual(values = c(Actual = "black", Forecast = "firebrick")) +
+  labs(x = NULL, y = "Percent (annualized)", colour = NULL, linetype = NULL,
+       title = "Post-2020 one-step forecasts against actual inflation") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r fig-kc-monitor-errors}
+#| fig-cap: "Post-2020 one-step forecast errors against the monitoring limits set from the 1960Q2–2019Q4 fitted errors. The solid line is the center line and the dashed lines are the three-standard-deviation limits."
+#| fig-pos: "H"
+#| fig-height: 3.2
+ggplot(post, aes(as.Date(target), error)) +
+  geom_hline(yintercept = limits[["CL"]], colour = "steelblue") +
+  geom_hline(yintercept = limits[c("LCL", "UCL")], colour = "firebrick", linetype = "dashed") +
+  geom_line(colour = "grey40") +
+  geom_point(size = 1.8) +
+  labs(x = NULL, y = "Error (actual minus forecast)",
+       title = "Monitoring chart for the selected model") +
+  theme_minimal()
+```
+
+```{r tbl-kc-periods}
+#| tbl-cap: "Post-2020 one-step errors by period. Positive errors are quarters where the model underpredicted inflation."
+#| tbl-pos: "H"
+post |>
+  mutate(Period = case_when(target < tsibble::yearquarter("2021 Q1") ~ "2020",
+                            target < tsibble::yearquarter("2023 Q1") ~ "2021–2022",
+                            TRUE ~ "2023–2026")) |>
+  group_by(Period) |>
+  summarise(n = n(), `Mean error` = mean(error), `Error SD` = sd(error),
+            RMSE = sqrt(mean(error^2)), `Positive errors` = sum(error > 0)) |>
+  kable(digits = 3, booktabs = TRUE)
+```
+
+No post-2020 error falls outside the limits. The two largest are 2021Q4 (6.51 points, 2.6 standard deviations from the center line) and 2021Q2 (5.42 points, 2.1 standard deviations). Overall, the post-2020 RMSE of 2.687 is lower than the 3.002 from 2000–2019, but the errors aren't evenly spread.
+
+The pattern by period matters more than any single quarter. In 2021–2022, the model underpredicted in 6 of 8 quarters, with a mean error of 2.13 and an error standard deviation of 3.56 against 2.49 before 2020, and the longest run of underprediction is 4 quarters, 2020Q3–2021Q2. This comes from how the model is built. Inflation peaked at 10.0% in 2021Q4, but the local mean only moves 5% of the way toward each new observation and the forecast only keeps 46% of the latest gap, so the forecast lagged behind the surge. The local mean rose from 1.90 at 2019Q4 to 3.28 by 2026Q3. From 2023 on, the errors settle down, with a mean error of -0.04 and a standard deviation of 1.55.
+
+This means there was no sudden break for the chart to flag, but there was a temporary stretch of persistent underprediction and higher variability in 2021–2022, followed by a return to stable, roughly unbiased errors. The limits are wide because the pre-2020 errors include the 1970s, the early 1980s, and 2008, so this chart can only flag very large single-quarter misses. The 2021–2022 bias shows up in the run of same-sign errors, not in any point beyond the limits.
 
 ## Assessment of the forecast findings (Stage 3: Step 8)
 
