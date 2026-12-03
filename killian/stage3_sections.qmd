@@ -1,0 +1,672 @@
+---
+title: "Forecasting U.S. CPI Inflation"
+subtitle: "Killian Carter's sections: 4 to 7 and Appendix D Steps 6 and 7"
+author: "Killian Carter"
+date: today
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    geometry: margin=1in
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r imports}
+library(vars)
+library(forecast)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(readr)
+library(lubridate)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+```
+
+```{r data}
+read_quarterly <- function(series, name) {
+  read_csv(paste0("../data/", series, ".csv"), show_col_types = FALSE) |>
+    mutate(observation_date = tsibble::yearmonth(observation_date)) |>
+    tsibble::as_tsibble(index = observation_date) |>
+    filter(month(observation_date) %in% c(3, 6, 9, 12)) |>
+    mutate(Quarter = tsibble::yearquarter(observation_date)) |>
+    tsibble::as_tsibble(index = Quarter) |>
+    transmute(date = as.Date(observation_date), !!name := .data[[series]])
+}
+
+quarterly_data <- read_quarterly("CPIAUCSL", "CPI") |>
+  inner_join(read_quarterly("UNRATE", "Unemployment"), by = c("Quarter", "date")) |>
+  inner_join(read_quarterly("TB3MS", "Treasury"), by = c("Quarter", "date")) |>
+  mutate(Inflation = 400 * log(CPI / lag(CPI))) |>
+  tsibble::filter_index("1960 Q1" ~ .) |>
+  select(Quarter, date, CPI, Inflation, Unemployment, Treasury)
+```
+
+```{r expanding-window}
+run_expanding_window <- function(data, models, first_origin = "1999 Q4",
+                                 last_target = "2019 Q4", horizons = c(1, 4, 8)) {
+  quarters <- data$Quarter
+  first <- which(quarters == tsibble::yearquarter(first_origin))
+  last <- which(quarters == tsibble::yearquarter(last_target))
+  out <- list()
+  for (i in first:(last - min(horizons))) {
+    data_T <- data[seq_len(i), ]
+    for (H in horizons[i + horizons <= last]) {
+      for (m in names(models)) {
+        out[[length(out) + 1]] <- tibble(origin = quarters[i], target = quarters[i + H],
+                                         h = H, model = m,
+                                         forecast = as.numeric(models[[m]](data_T, H)))
+      }
+    }
+  }
+  bind_rows(out)
+}
+
+attach_actuals <- function(forecasts, data) {
+  forecasts |>
+    left_join(tibble(target = data$Quarter, actual = data$Inflation), by = "target") |>
+    mutate(error = actual - forecast)
+}
+```
+
+```{r models}
+fc_rw <- function(data, H) {
+  data$Inflation[nrow(data)]
+}
+
+fc_4q <- function(data, H) {
+  mean(tail(data$Inflation, 4))
+}
+
+fc_arp <- function(data, H) {
+  fits <- lapply(1:4, function(p) arima(data$Inflation, order = c(p, 0, 0), method = "ML"))
+  predict(fits[[which.min(sapply(fits, BIC))]], n.ahead = H)$pred[H]
+}
+
+fc_direct_ar <- function(data, H) {
+  x <- data$Inflation
+  n <- length(x)
+  t <- 4:(n - H)
+  reg_data <- tibble(y = x[t + H], lag0 = x[t], lag1 = x[t - 1], lag2 = x[t - 2], lag3 = x[t - 3])
+  fits <- lapply(1:4, function(p) lm(reformulate(paste0("lag", 0:(p - 1)), "y"), data = reg_data))
+  new_data <- tibble(lag0 = x[n], lag1 = x[n - 1], lag2 = x[n - 2], lag3 = x[n - 3])
+  predict(fits[[which.min(sapply(fits, BIC))]], newdata = new_data)
+}
+
+local_mean <- function(pi, alpha = 0.05) {
+  tau <- numeric(length(pi))
+  tau[1] <- pi[1]
+  for (t in seq_along(pi)[-1]) {
+    tau[t] <- (1 - alpha) * tau[t - 1] + alpha * pi[t]
+  }
+  tau
+}
+
+add_local_mean <- function(data) {
+  data$tau <- local_mean(data$Inflation)
+  data$gap <- data$Inflation - data$tau
+  data
+}
+
+fc_gap_ar <- function(data, H) {
+  d <- add_local_mean(data)
+  g <- d$gap
+  n <- length(g)
+  idx <- 5:n
+  lags <- sapply(1:4, function(j) g[idx - j])
+  fits <- lapply(1:4, function(p) lm(g[idx] ~ lags[, 1:p, drop = FALSE]))
+  p <- which.min(sapply(fits, BIC))
+  b <- coef(fits[[p]])
+  path <- tail(g, p)
+  for (k in seq_len(H)) {
+    path <- c(path, b[1] + sum(b[-1] * rev(tail(path, p))))
+  }
+  d$tau[n] + path[length(path)]
+}
+
+fc_fixed_gap <- function(data, H) {
+  d <- add_local_mean(data)
+  tail(d$tau, 1) + 0.46^H * tail(d$gap, 1)
+}
+
+fc_direct_phillips <- function(data, H) {
+  x <- data$Inflation
+  u <- data$Unemployment
+  n <- length(x)
+  t <- 4:(n - H)
+  reg_data <- tibble(y = x[t + H], lag0 = x[t], lag1 = x[t - 1], lag2 = x[t - 2],
+                     lag3 = x[t - 3], UNRATE = u[t])
+  fits <- lapply(1:4, function(p)
+    lm(reformulate(c(paste0("lag", 0:(p - 1)), "UNRATE"), "y"), data = reg_data))
+  new_data <- tibble(lag0 = x[n], lag1 = x[n - 1], lag2 = x[n - 2], lag3 = x[n - 3],
+                     UNRATE = u[n])
+  predict(fits[[which.min(sapply(fits, BIC))]], newdata = new_data)
+}
+
+fc_var <- function(data, H) {
+  y <- sapply(c("Inflation", "Unemployment", "Treasury"), function(v) data[[v]])
+  p <- VARselect(y, lag.max = 4, type = "const")$selection[["SC(n)"]]
+  predict(VAR(y, p = p, type = "const"), n.ahead = H)$fcst$Inflation[H, "fcst"]
+}
+
+fc_local_level <- function(data, H) {
+  predict(StructTS(data$Inflation, type = "level"), n.ahead = H)$pred[H]
+}
+
+models9 <- list(
+  "Random walk" = fc_rw,
+  "Four-quarter average" = fc_4q,
+  "Selected AR(p)" = fc_arp,
+  "Direct AR" = fc_direct_ar,
+  "Gap AR" = fc_gap_ar,
+  "Fixed-persistence gap" = fc_fixed_gap,
+  "Direct Phillips-curve" = fc_direct_phillips,
+  "VAR" = fc_var,
+  "Local-level state-space" = fc_local_level
+)
+
+forecast_results9 <- run_expanding_window(quarterly_data, models9) |>
+  attach_actuals(quarterly_data)
+```
+
+```{r combinations}
+components <- c("Selected AR(p)", "Direct AR", "Gap AR", "Fixed-persistence gap",
+                "Direct Phillips-curve", "VAR", "Local-level state-space")
+
+combined_results <- forecast_results9 |>
+  filter(model %in% components) |>
+  group_by(origin, target, h) |>
+  group_modify(function(g, key) {
+    f <- g$forecast[match(components, g$model)]
+    past <- forecast_results9 |>
+      filter(h == key$h, target <= key$origin, model %in% components)
+    counts <- sapply(components, function(m) sum(past$model == m))
+    if (all(counts >= 8)) {
+      w <- 1 / sapply(components, function(m) sqrt(mean(past$error[past$model == m]^2)))
+    } else {
+      w <- rep(1, length(components))
+    }
+    tibble(model = c("Equal-weight combination", "Inverse-RMSE combination"),
+           forecast = c(mean(f), sum(w * f) / sum(w)))
+  }) |>
+  ungroup()
+
+forecast_results11 <- bind_rows(
+  select(forecast_results9, origin, target, h, model, forecast),
+  combined_results) |>
+  attach_actuals(quarterly_data)
+
+accuracy_results11 <- forecast_results11 |>
+  group_by(model, h) |>
+  summarise(RMSE = sqrt(mean(error^2)), MAE = mean(abs(error)),
+            Mean_error = mean(error), .groups = "drop") |>
+  group_by(h) |>
+  mutate(Relative_RMSE = RMSE / RMSE[model == "Four-quarter average"],
+         MAE_rank = min_rank(MAE)) |>
+  ungroup()
+```
+
+```{r dm-hln}
+benchmark <- "Four-quarter average"
+combinations <- c("Equal-weight combination", "Inverse-RMSE combination")
+
+run_dm <- function(model1, model2, H) {
+  matched <- inner_join(
+    filter(forecast_results11, model == model1, h == H) |> select(origin, target, e1 = error),
+    filter(forecast_results11, model == model2, h == H) |> select(origin, target, e2 = error),
+    by = c("origin", "target"))
+  test <- dm.test(matched$e1, matched$e2, h = H, power = 2, varestimator = "bartlett")
+  tibble(Model_1 = model1, Model_2 = model2, h = H,
+         RMSE_difference = sqrt(mean(matched$e1^2)) - sqrt(mean(matched$e2^2)),
+         DM_HLN = as.numeric(test$statistic), p_value = test$p.value)
+}
+
+dm_results <- bind_rows(lapply(c(1, 4, 8), function(H) {
+  best_indv <- accuracy_results11 |>
+    filter(h == H, !model %in% combinations) |>
+    slice_min(RMSE, n = 1) |>
+    pull(model)
+  model1 <- c(setdiff(names(models9), benchmark), combinations,
+              "Gap AR", "Direct Phillips-curve", "Local-level state-space", "VAR",
+              combinations)
+  model2 <- c(rep(benchmark, 10), "Selected AR(p)", "Direct AR", "Selected AR(p)",
+              "Selected AR(p)", best_indv, best_indv)
+  bind_rows(Map(run_dm, model1, model2, H))
+}))
+```
+
+```{r selection}
+simplicity <- c(
+  "Random walk" = 1, "Four-quarter average" = 1, "Fixed-persistence gap" = 1,
+  "Selected AR(p)" = 2, "Direct AR" = 2, "Gap AR" = 2, "Local-level state-space" = 2,
+  "Direct Phillips-curve" = 3, "VAR" = 3,
+  "Equal-weight combination" = 4, "Inverse-RMSE combination" = 5)
+simplicity_label <- c("Fixed or no parameters", "Estimated, univariate",
+                      "Estimated, multivariate", "Equal weights", "Estimated weights")
+
+scores <- accuracy_results11 |>
+  select(model, h, Relative_RMSE) |>
+  pivot_wider(names_from = h, values_from = Relative_RMSE, names_prefix = "h") |>
+  mutate(Score = (h1 + h4 + h8) / 3, Simplicity = simplicity[model]) |>
+  arrange(Score)
+
+selected <- scores |>
+  filter(Score - min(Score) < 0.01) |>
+  arrange(Simplicity, Score) |>
+  slice(1) |>
+  pull(model)
+```
+
+```{r monitoring}
+hist_data <- add_local_mean(tsibble::filter_index(quarterly_data, ~ "2019 Q4"))
+pre_errors <- (hist_data$Inflation - (lag(hist_data$tau) + 0.46 * lag(hist_data$gap)))[-1]
+limits <- mean(pre_errors) + c(LCL = -3, CL = 0, UCL = 3) * sd(pre_errors)
+
+first <- which(quarterly_data$Quarter == tsibble::yearquarter("2019 Q4"))
+post <- bind_rows(lapply(first:(nrow(quarterly_data) - 1), function(i) {
+  tibble(origin = quarterly_data$Quarter[i], target = quarterly_data$Quarter[i + 1],
+         forecast = models9[[selected]](quarterly_data[seq_len(i), ], 1))
+})) |>
+  attach_actuals(quarterly_data)
+```
+
+\setcounter{section}{3}
+
+# Forecasting design
+
+We forecast quarterly CPI inflation from a series of forecast origins and score each forecast against the inflation that actually happened later.
+Every model gets the same data at each origin, forecasts the same target quarters, and is scored the same way, and nothing after an origin is used for a forecast made at that origin.
+
+## Periods and information flow
+
+| Period | Role |
+|---|---|
+| 1960Q1–1999Q4 | Initial analysis, design, and estimation |
+| 2000Q1–2019Q4 | Historical out-of-sample comparison and selection |
+| 2020Q1–2026Q3 | Final evaluation and monitoring |
+
+We use the first period to study the data and set the design. The variables, transformations, candidate lag ranges, estimation methods, horizons, and forecast rules in Sections 4 and 5 were all fixed using this period, and they stay the same afterwards.
+
+The second period is the historical comparison, and it uses an expanding window. A forecast origin $T$ is the quarter a forecast is made in and the last quarter of its estimation sample. For example, at the first origin, 1999Q4, every model is estimated on 1960Q1–1999Q4 only and forecasts 2000Q1 ($h=1$), 2000Q4 ($h=4$), and 2001Q4 ($h=8$). We then add 2000Q1 to the sample, move the origin to 2000Q1, re-estimate every model, and forecast again. The lag orders, coefficients, and local mean get recomputed at each origin, but the rules that produce them never change.
+
+The third period is the post-2020 evaluation, and only the model selected in Section 7 is used here. It's estimated once with data through 2019Q4 and kept fixed, so its post-2020 errors show how a model picked with pre-2020 evidence would have done after 2020. However, its one-step forecasts still use the data available at each post-2020 origin.
+
+## Targets and horizons
+
+A forecast made at origin $T$ for horizon $h$ targets quarter $T+h$, and we only forecast at $h=1$, $h=4$, and $h=8$. Every horizon starts at the 1999Q4 origin and stops at the 2019Q4 target, so the longer horizons run out of targets sooner and end up with fewer errors (@tbl-kc-design).
+
+```{r tbl-kc-design}
+#| tbl-cap: "Historical forecast origins, target periods and number of forecast errors per model."
+#| tbl-pos: "H"
+forecast_results11 |>
+  filter(model == benchmark) |>
+  group_by(h) |>
+  summarise(`First origin` = min(origin), `Last origin` = max(origin),
+            `Target period` = paste0(min(target), "–", max(target)),
+            `Errors per model` = n()) |>
+  mutate(across(c(`First origin`, `Last origin`, `Target period`), ~ gsub(" ", "", .x)),
+         h = paste0("$h=", h, "$")) |>
+  rename(Horizon = h) |>
+  kable(booktabs = TRUE)
+```
+
+## Accuracy measures and planned tests
+
+For model $j$, target quarter $t$, and horizon $h$, the forecast error is
+
+$$
+e_{j,t}^{(h)}=\pi_t-\widehat\pi_{j,t\mid t-h}^{(h)}.
+$$
+
+A positive error means the model underpredicted inflation, and a negative error means it overpredicted. We only attach realized inflation after a forecast is saved, so it never goes into the forecast. At each horizon, we compute
+
+$$
+RMSE_{j,h}=\sqrt{\frac{1}{n_h}\sum_t\left(e_{j,t}^{(h)}\right)^2},
+\qquad
+rRMSE_{j,h}=\frac{RMSE_{j,h}}{RMSE_{4Q,h}},
+$$
+
+$$
+MAE_{j,h}=\frac{1}{n_h}\sum_t\left|e_{j,t}^{(h)}\right|,
+\qquad
+ME_{j,h}=\frac{1}{n_h}\sum_t e_{j,t}^{(h)}.
+$$
+
+RMSE is the main criterion. Squaring gives big misses more weight, and big inflation misses are the ones that matter most to people using the forecast. Relative RMSE divides by the RMSE of the four-quarter-average benchmark, so a value below 1 means the model beat it. MAE shows whether a ranking comes from generally smaller errors or from a few big ones, and mean error keeps the sign, so it shows systematic underprediction ($ME>0$) or overprediction ($ME<0$).
+
+The Diebold–Mariano test with the Harvey–Leybourne–Newbold small-sample correction (DM–HLN) tests whether the difference in squared-error loss between two models is zero. We set these comparisons before looking at any results.
+
+1. Every other model against the four-quarter-average benchmark.
+2. Gap AR against AR($p$), for the changing mean.
+3. Direct Phillips curve against direct AR, for what unemployment adds.
+4. Local-level state-space model against AR($p$), for a changing inflation level.
+5. VAR against AR($p$), for what unemployment and the bill rate add together.
+6. Each forecast combination against the single model with the lowest RMSE at that horizon.
+
+We run each comparison separately at $h=1$, $h=4$, and $h=8$ on errors matched by origin and target quarter, which gives 48 tests. The test is given the horizon so its variance accounts for the overlap in multi-step errors, and the HLN correction adjusts for the small number of errors.
+
+## Corrections to the Stage 1 plan
+
+| Original decision | Corrected decision | Reason | Made without using post-2020 outcomes? |
+|---|---|---|---|
+| Unemployment and the Treasury bill rate used quarterly averages of the monthly values, while CPI used the last month of each quarter | All three series use the last month of each quarter (March, June, September, and December) | Every series follows the same rule, so each quarterly value is what was observed at the end of that quarter, the same timing as CPI inflation | Yes |
+| PELT change-point analysis on raw inflation with the BIC penalty | Inflation is divided by a robust noise scale, $\text{MAD}(\Delta\pi_t)/\sqrt{2}$, before running PELT | `cpt.mean()` assumes the noise has variance 1, so on raw inflation the penalty was too small and PELT found 17 breaks instead of a few regimes | Yes |
+
+None of the forecasting design was changed after looking at post-2020 outcomes.
+
+# Forecasting methods
+
+We compare eleven forecasts across five families. Each family answers one of the study's questions, so we present the models by family instead of the order we built them in (@tbl-kc-families). The full specifications and real-time diagnostics for the VAR and local-level model are in Appendix D.
+
+```{r tbl-kc-families}
+#| tbl-cap: "Model families and the comparison each one supports."
+#| tbl-pos: "H"
+tibble::tibble(
+  Family = c("Benchmarks", "Autoregressions", "Changing mean", "Additional predictors",
+             "Forecast combinations"),
+  Models = c("Random walk, four-quarter average", "AR($p$), direct AR",
+             "Gap AR, fixed-persistence gap, local-level state-space",
+             "Direct Phillips curve, VAR", "Equal-weight, inverse-RMSE"),
+  `Question it answers` = c(
+    "How hard is a simple forecast to beat?",
+    "How well does past inflation alone forecast, iterated or direct?",
+    "Does letting the typical inflation level change help?",
+    "Do unemployment and the bill rate add information beyond inflation?",
+    "Does averaging across models beat the best single model?")) |>
+  kable(booktabs = TRUE)
+```
+
+## Benchmarks and autoregressions
+
+The random walk forecasts the latest inflation rate at every horizon, $\widehat\pi_{T+h\mid T}^{RW}=\pi_T$. It has no parameters and reacts fully to the last quarter, noise included. The four-quarter-average benchmark uses
+
+$$
+\widehat\pi_{T+h\mid T}^{4Q}=\frac14\sum_{j=0}^{3}\pi_{T-j}
+$$
+
+at every horizon. Averaging four quarters smooths out any one noisy quarter while still following recent inflation, and this forecast is the denominator for every relative RMSE.
+
+The AR($p$) model is
+
+$$
+\pi_t=c+\sum_{j=1}^{p}\phi_j\pi_{t-j}+\varepsilon_t,
+$$
+
+estimated by maximum likelihood at each origin. Its forecasts are iterated, so the same equation is used at every horizon and each forecast feeds into the next. If the estimated AR is stationary, its forecasts converge to the fixed long-run mean $c/(1-\sum_j\phi_j)$.
+
+The direct AR estimates a separate equation for each horizon,
+
+$$
+\pi_{t+h}=c_h+\sum_{j=0}^{p_h-1}\phi_{h,j}\pi_{t-j}+\varepsilon_{t+h}.
+$$
+
+At origin $T$, it only uses rows with $t+h\le T$, so every response has already been observed, and the forecast plugs $\pi_T,\dots,\pi_{T-p_h+1}$ into the equation for that horizon. This means an error in the one-step equation doesn't build up across horizons, but each longer-horizon equation loses the last $h$ rows before the origin.
+
+For both models, and every lag choice below, BIC picks the lag order from 1 to 4 at each origin. The candidate lag orders are fit on the same rows so their BIC values are comparable.
+
+## Changing-mean forecasts
+
+Following Faust and Wright (2013), the local mean is simple exponential smoothing of inflation with the weight fixed at $\alpha=0.05$,
+
+$$
+\tau_{1960Q1}=\pi_{1960Q1},
+\qquad
+\tau_t=0.95\tau_{t-1}+0.05\pi_t,
+\qquad
+g_t=\pi_t-\tau_t.
+$$
+
+The local mean is one-sided, since $\tau_T$ only depends on $\pi_T$ and earlier values. It's rebuilt from each origin's sample, and the value for any quarter matches the one computed from the full sample, so no later data go into it. The gap $g_t$ is how far inflation sits above or below this slowly moving level.
+
+The gap AR fits $g_t=a+\sum_{j=1}^{p}\rho_jg_{t-j}+v_t$ by OLS, iterates the gap forecast forward, and adds the current local mean back, $\widehat\pi_{T+h\mid T}^{GAP}=\tau_T+\widehat g_{T+h\mid T}$. The local mean is held at $\tau_T$ because the future inflation needed to update it hasn't been observed yet.
+
+The fixed-persistence forecast is
+
+$$
+\widehat\pi_{T+h\mid T}^{FIX}=\tau_T+0.46^h g_T .
+$$
+
+The 0.46 comes from Faust and Wright (2013) instead of being estimated. Nothing in this forecast is fit to our data, so it has no estimation error. Comparing it with the gap AR tells us whether estimating the gap's persistence is worth the extra uncertainty.
+
+## Phillips-curve forecast
+
+The direct Phillips curve adds the unemployment rate at $t$ to the direct AR,
+
+$$
+\pi_{t+h}=c_h+\sum_{j=0}^{p_h-1}\phi_{h,j}\pi_{t-j}+\lambda_hu_t+\varepsilon_{t+h},
+$$
+
+with the same rows, lag rule, and one equation per horizon. The forecast uses $u_T$, which is already observed at the origin. This model tests predictive information, not causation, so a nonzero $\lambda_h$ would mean unemployment helps predict inflation, not that it drives it. The Stage 2 evidence also limits how we can read its coefficients. Unemployment behaves like an $I(1)$ series over 1960–1999, with a lag-1 autocorrelation of 0.97, while inflation's stationarity was left unresolved. A regression of inflation on a regressor this persistent can give coefficients that drift as the window grows, so $\lambda_h$ is best read as a forecasting weight for this sample.
+
+## Constant-coefficient VAR
+
+The VAR models $y_t=(\pi_t,u_t,r_t)'$ together in levels,
+
+$$
+y_t=c+A_1y_{t-1}+\cdots+A_py_{t-p}+\varepsilon_t,
+$$
+
+with $p$ from 1 to 4 picked by the system BIC at each origin. The forecasts are iterated through eight quarters, and we keep the inflation part at $h=1$, $h=4$, and $h=8$. The coefficients stay constant within each estimated VAR and get re-estimated each time the origin moves forward. The main limitation comes from the Stage 2 tests. Unemployment and the bill rate look $I(1)$ and inflation's stationarity is unresolved, so a stable levels VAR implies fixed long-run means that the inflation evidence doesn't support, and estimates near a unit root are biased toward faster mean reversion. To add to this, beyond $h=1$ the inflation forecast also depends on the VAR's own forecasts of unemployment and the bill rate.
+
+## Local-level state-space model
+
+The local-level model splits inflation into an underlying level and temporary noise,
+
+$$
+\pi_t=\mu_t+\varepsilon_t,
+\qquad
+\mu_t=\mu_{t-1}+\eta_t,
+$$
+
+where $\varepsilon_t\sim N(0,\sigma_\varepsilon^2)$ moves inflation for one quarter only and $\eta_t\sim N(0,\sigma_\eta^2)$ moves the level permanently. At each origin, both variances are estimated by maximum likelihood, and the Kalman filter gives the current level $\widehat\mu_{T\mid T}$. Since the future disturbances have mean zero, the forecast is that level at every horizon, $\widehat\pi_{T+h\mid T}^{LL}=\widehat\mu_{T\mid T}$. In steady state, the filter has the same form as the exponential smoothing in the changing-mean models, except the smoothing weight is estimated instead of fixed at 0.05 and there's no gap term.
+
+## Forecast combinations
+
+Both combinations use the same seven components, which are the AR($p$), direct AR, gap AR, fixed-persistence gap, Phillips-curve, VAR, and local-level models, and they leave out the two benchmarks. At every origin, the seven $h=1$ forecasts are combined into one $h=1$ forecast, and the same is done separately for $h=4$ and $h=8$. The equal-weight combination gives each component a weight of $1/7$, while the inverse-RMSE combination gives more weight to the components that forecast better in the past,
+
+$$
+w_{j,T,h}=\frac{1/RMSE_{j,T,h}^{past}}{\sum_{k=1}^{7}1/RMSE_{k,T,h}^{past}},
+\qquad
+\widehat\pi_{T+h\mid T}^{IR}=\sum_{j=1}^{7}w_{j,T,h}\widehat\pi_{j,T+h\mid T},
+$$
+
+where $RMSE_{j,T,h}^{past}$ only uses the component's $h$-step errors with a target quarter no later than $T$. These errors were all observable at the origin, so no future errors go into the weights. The combination uses equal weights until every component has at least eight past errors at that horizon.
+
+# Historical out-of-sample results
+
+## Main historical accuracy results through 2019Q4
+
+@tbl-kc-main summarizes the historical comparison for all eleven forecasts. The target periods are 2000Q1–2019Q4 at $h=1$ (80 errors per model), 2000Q4–2019Q4 at $h=4$ (77 errors), and 2001Q4–2019Q4 at $h=8$ (73 errors). The full results by model and horizon are in Appendix B.
+
+```{r tbl-kc-main}
+#| tbl-cap: "Historical forecast accuracy through 2019Q4. Relative RMSE is the model's RMSE divided by the four-quarter-average RMSE at the same horizon. MAE evidence gives the model's MAE rank among the eleven forecasts at h = 1, 4 and 8. Mean-error direction says whether the mean error is negative (over) or positive (under) at all three horizons, followed by the mean errors at h = 1, 4 and 8."
+#| tbl-pos: "H"
+accuracy_results11 |>
+  arrange(match(model, c(names(models9), combinations)), h) |>
+  group_by(model = factor(model, levels = unique(model))) |>
+  summarise(
+    r1 = sprintf("%.3f", Relative_RMSE[h == 1]),
+    r4 = sprintf("%.3f", Relative_RMSE[h == 4]),
+    r8 = sprintf("%.3f", Relative_RMSE[h == 8]),
+    mae = paste(MAE_rank, collapse = ", "),
+    me = paste0(case_when(all(Mean_error < 0) ~ "Over", all(Mean_error > 0) ~ "Under",
+                          TRUE ~ "Mixed"),
+                " (", paste(sprintf("%.2f", Mean_error), collapse = ", "), ")")) |>
+  kable(format = "latex", booktabs = TRUE, linesep = "", align = "lrrrll",
+        col.names = c("Model", "h = 1", "h = 4", "h = 8",
+                      "MAE evidence (rank)", "Mean-error direction")) |>
+  add_header_above(c(" " = 1, "Relative RMSE" = 3, " " = 2)) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+The fixed-persistence gap model has the lowest RMSE at all three horizons. At $h=1$, 2 models beat the benchmark, the fixed-persistence gap (1.2%) and local-level state-space (0.3%). At $h=4$, 4 models beat it, the fixed-persistence gap (6.7%), gap AR (2.2%), inverse-RMSE combination (0.5%), and equal-weight combination (0.4%). At $h=8$, 5 models beat it, the fixed-persistence gap (8.8%), gap AR (5.2%), inverse-RMSE combination (1.8%), equal-weight combination (1.7%), and local-level state-space (0.4%). The gains are small at $h=1$ and grow with the horizon, mostly for the changing-mean models.
+
+RMSE and MAE rank the models in a similar order, with rank correlations of 0.95, 0.97, and 0.99 at $h=1$, $h=4$, and $h=8$. The one difference at the top is at $h=1$, where the local-level state-space model has the lowest MAE (1.849 against 1.873) but not the lowest RMSE, so its typical errors are slightly smaller and its big ones slightly larger. At every horizon, MAE is only 59% to 69% of RMSE, which means a few very large misses, led by 2008Q4, push RMSE up for every model.
+
+Overprediction is the norm from 2000 to 2019, with 10, 11, and 11 of the eleven forecasts having negative mean error at $h=1$, $h=4$, and $h=8$. The bias grows with the horizon for the models that lean on a long-run level estimated mostly from the higher inflation before 2000, and the direct Phillips-curve model is the most negative at $h=8$ (-1.58). The benchmarks and the local-level model stay close to zero since they only follow recent inflation.
+
+The advanced models don't improve on the best core model. The best advanced forecast is the local-level state-space model at $h=1$ and the inverse-RMSE combination at $h=4$ and $h=8$, but none of them beats the fixed-persistence gap model at any horizon. The VAR has a higher RMSE than the benchmark at every horizon, and the combinations sit between the best and worst components, which is what you'd expect from averaging.
+
+## Planned forecast-comparison tests
+
+@tbl-kc-dm reports every planned DM–HLN comparison. A negative RMSE difference means the first model in the pair is more accurate, and an asterisk marks $p<0.05$. Appendix C has the same tests with their sample sizes and plain-language conclusions.
+
+```{r tbl-kc-dm}
+#| tbl-cap: "Planned DM-HLN comparisons through 2019Q4. Each cell group gives the RMSE difference (first model minus second), the DM-HLN statistic and its p-value. The best individual model is the fixed-persistence gap at every horizon. * p < 0.05."
+#| tbl-pos: "H"
+short <- c("Random walk" = "Random walk", "Four-quarter average" = "4Q avg.",
+           "Selected AR(p)" = "AR(p)", "Direct AR" = "Direct AR", "Gap AR" = "Gap AR",
+           "Fixed-persistence gap" = "Fixed gap", "Direct Phillips-curve" = "Phillips",
+           "VAR" = "VAR", "Local-level state-space" = "Local level",
+           "Equal-weight combination" = "Equal wt.", "Inverse-RMSE combination" = "Inv. RMSE")
+dm_results |>
+  mutate(Comparison = paste(short[Model_1], "vs",
+                            ifelse(Model_1 %in% combinations & Model_2 != benchmark,
+                                   "best individual", short[Model_2])),
+         d = sprintf("%.3f", RMSE_difference),
+         s = sprintf("%.2f", DM_HLN),
+         p = paste0(sprintf("%.3f", p_value), ifelse(p_value < 0.05, "*", ""))) |>
+  select(Comparison, h, d, s, p) |>
+  pivot_wider(names_from = h, values_from = c(d, s, p)) |>
+  select(Comparison, d_1, s_1, p_1, d_4, s_4, p_4, d_8, s_8, p_8) |>
+  kable(format = "latex", booktabs = TRUE, linesep = "", align = "lrrrrrrrrr",
+        col.names = c("Comparison", rep(c("Diff.", "DM", "p"), 3))) |>
+  add_header_above(c(" " = 1, "h = 1" = 3, "h = 4" = 3, "h = 8" = 3)) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+Only 4 of the 48 tests are significant at 5%, and none of the 30 comparisons against the benchmark are. The closest is the fixed-persistence gap at $h=4$, with an RMSE 0.195 lower than the benchmark and $p=$ 0.051. This means the gains over the benchmark show up in the sample, but they're too small compared to how noisy the errors are to rule out chance.
+
+The focused comparisons tell a clearer story. The gap AR beats AR($p$) at every horizon, and the difference is significant at $h=4$ ($p=$ 0.032) and $h=8$ ($p=$ 0.011), which is the strongest evidence that a changing inflation level helps. The local-level model beats AR($p$) at $h=1$ and $h=8$, but not significantly. Adding unemployment never helps, since the Phillips curve has a higher RMSE than the direct AR at every horizon and the VAR is less accurate than AR($p$) at every horizon. Lastly, neither combination beats the best individual model, and both are significantly worse than the fixed-persistence gap at $h=4$ ($p=$ 0.039 for both).
+
+## Diagnostics affecting interpretation
+
+The gap AR has the lowest $h=1$ RMSE among the estimated core models, so we refit it through 2019Q4 and checked its residuals (Appendix C). BIC picks 3 lags, and the Ljung–Box test at 12 lags gives $p=$ 0.264, so there's no clear serial correlation left and adding lags probably wouldn't help. However, the residual variance isn't stable. The 20-quarter rolling standard deviation runs from 0.69 to 4.93, and the five largest residuals, led by 2008Q4, make up 37.5% of the sum of squared residuals.
+
+This affects how much weight the results can carry. Since a few quarters dominate the squared errors, RMSE comparisons depend heavily on how each model handled those quarters, which is one reason so few DM–HLN tests reject. It also means intervals built from one constant error variance will be too narrow in volatile periods and too wide in calm ones, which matters for the monitoring limits in Section 8.
+
+# Selection of the forecasting model
+
+We pick one model for the post-2020 evaluation using only targets through 2019Q4. For every model in the full comparison, we compute
+
+$$
+Score_j=\frac{rRMSE_{j,1}+rRMSE_{j,4}+rRMSE_{j,8}}{3},
+$$
+
+and pick the lowest score. If two scores are within 0.01 of each other, we go with the simpler model, putting fixed or no-parameter models before estimated ones, univariate before multivariate, and equal weights before estimated weights. The DM–HLN results inform the conclusions in Section 9, but they play no part in this choice.
+
+```{r tbl-kc-scores}
+#| tbl-cap: "Selection scores using targets through 2019Q4, sorted from lowest to highest. The simplicity class is used only if two scores differ by less than 0.01."
+#| tbl-pos: "H"
+scores |>
+  transmute(model, sprintf("%.3f", h1), sprintf("%.3f", h4), sprintf("%.3f", h8),
+            sprintf("%.4f", Score), simplicity_label[Simplicity]) |>
+  kable(format = "latex", booktabs = TRUE, linesep = "", align = "lrrrrl",
+        col.names = c("Model", "h = 1", "h = 4", "h = 8", "Score", "Simplicity class")) |>
+  add_header_above(c(" " = 1, "Relative RMSE" = 3, " " = 2)) |>
+  kable_styling(latex_options = "HOLD_position", font_size = 9)
+```
+
+The fixed-persistence gap model has the lowest score, 0.9444, so it's the one we select. The next best is the gap AR at 0.9774, a difference of 0.0329, so the 0.01 simplicity rule isn't needed. The selected model also has the lowest relative RMSE at each horizon on its own, so it would win under any weighting of the three horizons, not just the equal weights in the score. It's also in the simplest class of models in the comparison, since the smoothing weight of 0.05 and the persistence of 0.46 are both fixed, so there's nothing to estimate when we fit it through 2019Q4.
+
+# Appendix D — Stage 3 analysis {.unnumbered}
+
+## Model selection (Stage 3: Step 6) {.unnumbered}
+
+The score averages each model's relative RMSE at $h=1$, $h=4$, and $h=8$, using the same 80, 77, and 73 targets through 2019Q4 as Step 4. Section 7 reports the scores for all eleven forecasts. The code computes the score from `accuracy_results11`, treats every model within 0.01 of the lowest score as tied with it, and picks the simplest tied model using the order in @tbl-kc-simplicity.
+
+```{r tbl-kc-simplicity}
+#| tbl-cap: "Simplicity order used for the 0.01 tie rule, from simplest (1) to most complex (5)."
+#| tbl-pos: "H"
+tibble(Order = 1:5, Class = simplicity_label,
+       Models = sapply(1:5, function(k) paste(names(simplicity)[simplicity == k], collapse = ", "))) |>
+  kable(booktabs = TRUE)
+```
+
+No other model is within 0.01 of the lowest score, so the tie rule isn't needed. The selected model is the fixed-persistence gap, with a score of 0.9444 against 0.9774 for the gap AR. Its relative RMSE is 0.988, 0.933, and 0.912 at the three horizons, the lowest of any model at each one. However, its DM–HLN tests against the benchmark aren't significant at any horizon, so this choice reflects the best historical accuracy, not a proven improvement over the benchmark.
+
+## Post-2020 evaluation and monitoring (Stage 3: Step 7) {.unnumbered}
+
+Monitoring checks whether the fixed-persistence gap model kept performing after 2019Q4. The model is fixed at its 2019Q4 specification, and since its smoothing weight (0.05) and persistence (0.46) were never estimated, there's nothing to fit. The local mean still updates each quarter as new inflation comes in, since it's part of how the forecast is built, not a parameter.
+
+The historical one-step fitted errors are $e_t=\pi_t-(\tau_{t-1}+0.46\,g_{t-1})$ for 1960Q2–2019Q4, which gives 239 errors. Their mean and standard deviation set the limits,
+
+$$
+CL=\bar e_{pre}=0.092,
+\qquad
+LCL=\bar e_{pre}-3s_{e,pre}=-7.36,
+\qquad
+UCL=\bar e_{pre}+3s_{e,pre}=7.55,
+$$
+
+with $s_{e,pre}=$ 2.486. Since nothing is estimated, the fitted errors for 2000Q1–2019Q4 are exactly the expanding-window $h=1$ errors from Step 4.
+
+At each origin from 2019Q4 to the second-to-last available quarter, the model forecasts the next quarter using only data through that origin. This gives 27 one-step forecasts for 2020Q1–2026Q3.
+
+```{r tbl-kc-post-acc}
+#| tbl-cap: "One-step forecast accuracy of the selected model, historical period and post-2020 period."
+#| tbl-pos: "H"
+bind_rows(
+  forecast_results11 |> filter(model == selected, h == 1) |> mutate(Period = "2000Q1–2019Q4"),
+  post |> mutate(Period = "2020Q1–2026Q3")) |>
+  group_by(Period) |>
+  summarise(n = n(), RMSE = sqrt(mean(error^2)), MAE = mean(abs(error)),
+            `Mean error` = mean(error), `Error SD` = sd(error)) |>
+  kable(digits = 3, booktabs = TRUE)
+```
+
+```{r fig-kc-monitor-fc}
+#| fig-cap: "Actual inflation and the selected model's one-step forecasts, 2020Q1 onward. Each forecast uses only data through the previous quarter."
+#| fig-pos: "H"
+#| fig-height: 3.2
+post |>
+  select(target, Actual = actual, Forecast = forecast) |>
+  pivot_longer(-target, names_to = "series") |>
+  ggplot(aes(as.Date(target), value, colour = series, linetype = series)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_line() +
+  geom_point(size = 1.2) +
+  scale_colour_manual(values = c(Actual = "black", Forecast = "firebrick")) +
+  labs(x = NULL, y = "Percent (annualized)", colour = NULL, linetype = NULL,
+       title = "Post-2020 one-step forecasts against actual inflation") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r fig-kc-monitor-errors}
+#| fig-cap: "Post-2020 one-step forecast errors against the monitoring limits set from the 1960Q2–2019Q4 fitted errors. The solid line is the center line and the dashed lines are the three-standard-deviation limits."
+#| fig-pos: "H"
+#| fig-height: 3.2
+ggplot(post, aes(as.Date(target), error)) +
+  geom_hline(yintercept = limits[["CL"]], colour = "steelblue") +
+  geom_hline(yintercept = limits[c("LCL", "UCL")], colour = "firebrick", linetype = "dashed") +
+  geom_line(colour = "grey40") +
+  geom_point(size = 1.8) +
+  labs(x = NULL, y = "Error (actual minus forecast)",
+       title = "Monitoring chart for the selected model") +
+  theme_minimal()
+```
+
+```{r tbl-kc-periods}
+#| tbl-cap: "Post-2020 one-step errors by period. Positive errors are quarters where the model underpredicted inflation."
+#| tbl-pos: "H"
+post |>
+  mutate(Period = case_when(target < tsibble::yearquarter("2021 Q1") ~ "2020",
+                            target < tsibble::yearquarter("2023 Q1") ~ "2021–2022",
+                            TRUE ~ "2023–2026")) |>
+  group_by(Period) |>
+  summarise(n = n(), `Mean error` = mean(error), `Error SD` = sd(error),
+            RMSE = sqrt(mean(error^2)), `Positive errors` = sum(error > 0)) |>
+  kable(digits = 3, booktabs = TRUE)
+```
+
+No post-2020 error falls outside the limits. The two largest are 2021Q4 (6.51 points, 2.6 standard deviations from the center line) and 2021Q2 (5.42 points, 2.1 standard deviations). Overall, the post-2020 RMSE of 2.687 is lower than the 3.002 from 2000–2019, but the errors aren't evenly spread.
+
+The pattern by period matters more than any single quarter. In 2021–2022, the model underpredicted in 6 of 8 quarters, with a mean error of 2.13 and an error standard deviation of 3.56 against 2.49 before 2020, and the longest run of underprediction is 4 quarters, 2020Q3–2021Q2. This comes from how the model is built. Inflation peaked at 10.0% in 2021Q4, but the local mean only moves 5% of the way toward each new observation and the forecast only keeps 46% of the latest gap, so the forecast lagged behind the surge. The local mean rose from 1.90 at 2019Q4 to 3.28 by 2026Q3. From 2023 on, the errors settle down, with a mean error of -0.04 and a standard deviation of 1.55.
+
+This means there was no sudden break for the chart to flag, but there was a temporary stretch of persistent underprediction and higher variability in 2021–2022, followed by a return to stable, roughly unbiased errors. The limits are wide because the pre-2020 errors include the 1970s, the early 1980s, and 2008, so this chart can only flag very large single-quarter misses. The 2021–2022 bias shows up in the run of same-sign errors, not in any point beyond the limits.
