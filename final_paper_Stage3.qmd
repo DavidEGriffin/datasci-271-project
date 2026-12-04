@@ -1109,6 +1109,81 @@ This means there was no sudden break for the chart to flag, but there was a temp
 
 ## Assessment of the forecast findings (Stage 3: Step 8)
 
+We assess the four paper-based claims and the monitoring claim using the criteria in the project guide. Claims 1 through 4 use targets through 2019Q4 (@tbl-accuracy and @tbl-dm-full), and Claim 5 uses the post-2020 monitoring results from Step 7. The benchmark throughout is the project's four-quarter average, and RMSE differences are the first model minus the second, as in Step 5. @tbl-ag-claims gives each verdict with the evidence that decides it.
+
+```{r tbl-ag-claims}
+#| tbl-cap: "Verdicts on the paper-based claims and the monitoring claim, with the evidence that decides each one"
+#| tbl-pos: "H"
+tibble::tribble(
+  ~Claim, ~Verdict, ~`Decisive evidence`,
+  "1. A simple benchmark is difficult to beat consistently", "Supported",
+  "None of the 30 DM-HLN tests against the benchmark is significant. The closest is the fixed-persistence gap at h = 4 (p = 0.051)",
+  "2. A changing inflation level improves forecasts", "Partially supported",
+  "The gap AR beats AR(p) significantly at h = 4 and h = 8, but the local-level model has no significant result (every p of at least 0.527)",
+  "3. More complex models aren't automatically more accurate", "Supported",
+  "The Phillips curve and the VAR have a higher RMSE than their simpler comparators at all three horizons",
+  "4. There is no universal winner", "Not supported",
+  "The fixed-persistence gap has the lowest RMSE at h = 1, 4, and 8",
+  "5. The selected model remained stable after 2020", "Partially supported",
+  "None of the 27 errors falls outside the limits, but 6 of 8 were underpredictions in 2021--2022"
+) |>
+  knitr::kable(format = "latex", booktabs = TRUE) |>
+  kableExtra::column_spec(1, width = "4.2cm") |>
+  kableExtra::column_spec(2, width = "2.4cm") |>
+  kableExtra::column_spec(3, width = "7.4cm")
+```
+
+**Claim 1: A simple benchmark is difficult to beat consistently. Supported.** None of the 30 comparisons against the benchmark is significant at the 5% level (@tbl-dm-full). Several models have a lower RMSE, including two at $h=1$, four at $h=4$, and five at $h=8$, so the benchmark isn't the most accurate forecast. The closest challenger is the fixed-persistence gap, with RMSE differences of $-0.037$, $-0.195$, and $-0.268$ ($p=0.851$, $0.051$, and $0.215$). Since no model has both a lower RMSE and a significant result at two or more horizons, the claim is supported.
+
+**Claim 2: Allowing the typical inflation level to change improves forecasts. Partially supported.** Only one of the two changing-mean models meets the criterion. The gap AR has a lower RMSE than the AR($p$) at all three horizons ($-0.022$, $-0.081$, and $-0.172$), and the difference is significant at $h=4$ ($p=0.032$) and $h=8$ ($p=0.011$). The local-level model is more accurate than the AR($p$) only at $h=1$ and $h=8$, and none of its tests is significant ($p=0.554$, $0.527$, and $0.845$). Its steady-state gain of 0.322 to 0.490 is far above the gap AR's fixed weight of 0.05, so it chases each new quarter much more closely. This suggests that how fast the level is allowed to move matters as much as whether it moves.
+
+**Claim 3: More complex models are not automatically more accurate. Supported.** The Phillips curve has a higher RMSE than the direct AR at every horizon ($0.058$, $0.009$, and $0.051$), and the VAR has a higher RMSE than the AR($p$) at every horizon ($0.224$, $0.147$, and $0.257$), with no significant test in either pair. The estimated gap AR also trails the fixed-persistence gap at every horizon, and inverse-RMSE weights differ from equal weights by at most 0.004 in RMSE. The planned tests don't cover these last two pairs, so we judge them on RMSE alone. Since no complex alternative shows a consistent pattern of lower RMSE supported by the tests, the claim is supported.
+
+**Claim 4: There is no universal winner. Not supported.** The fixed-persistence gap has the lowest RMSE at $h=1$ (3.002), $h=4$ (2.726), and $h=8$ (2.781), so the same model leads at every horizon. However, leading isn't the same as being significantly better. It doesn't significantly beat the benchmark at any horizon, and its only significant wins are against the two combinations at $h=4$ ($p=0.039$).
+
+**Claim 5: The selected model remained stable after 2020. Partially supported.** None of the 27 post-2020 one-step errors falls outside the limits of $-7.36$ and $7.55$ (@fig-kc-monitor-errors). However, the model underpredicted in 6 of 8 quarters during 2021--2022, with a mean error of 2.13 and an error standard deviation of 3.56 against 2.49 for the errors that set the limits (@tbl-kc-periods). Each limit judges one quarter at a time, so it can't flag a run like this. From 2023 onward the mean error is $-0.04$ and the standard deviation is 1.55, so the warning was a single episode and not a sustained change.
+
+**Comparison with Faust and Wright (2013).** Claims 1 and 3 agree with the paper's findings that a simple benchmark is hard to beat consistently and that more predictors and parameters don't guarantee better forecasts. Claim 2 partly agrees with its finding that a model tied to one permanent level can become outdated. Claim 4 is the clearest difference, since the paper found that the leader can change with the horizon. Our leading model borrows the paper's fixed persistence of 0.46 but measures the trend with a smoothed local mean instead of long-run inflation expectations, and we compare only eleven forecasts over 2000--2019, a mostly low and stable period that suits a slowly moving mean. Its margins are also small and not significant, so a different sample could change the leader. We also don't include survey forecasts, so we can't assess the paper's finding that they outperform model-based ones.
+
+**Limitations and how they affect the verdicts.**
+
+- *Low power.* We have 80, 77, and 73 errors, and the $h=4$ and $h=8$ errors overlap. A p-value above 0.05 means we can't separate two models, not that they're equally accurate, so the "supported" verdicts for Claims 1 and 3 partly reflect small differences we can't detect.
+- *Multiple testing.* With 48 tests at the 5% level, about 2 or 3 significant results could appear by chance. We found 4, so the gap AR evidence behind Claim 2 is the strongest we have but still limited.
+- *Nested comparisons.* The Phillips curve and the VAR roughly nest their comparators, and ordinary DM tests can penalize the larger nested model, which the Clark-West adjustment addresses. We keep DM-HLN as the project specifies, so Claim 3 shows these variables didn't improve forecasts in this sample, not that they have no predictive value or causal effect.
+- *Stationarity.* Our Stage 2 tests left inflation's order of integration unresolved and treated unemployment and the bill rate as $I(1)$. This is why the levels VAR may be misspecified, which could contribute to its poor showing under Claim 3.
+- *Model selection.* The fixed-persistence gap's score beats the gap AR's by 0.033, but it doesn't significantly beat the benchmark, so a different sample could lead to a different choice and a different Claim 4 verdict.
+- *Data and monitoring.* We use today's revised data, not the data available at each origin, which affects every verdict. Claim 5 rests on 27 quarters and limits widened by the 1970s, early 1980s, and 2008, so it depends on our reading of the 2021--2022 run.
+
+**Monitoring decision and final forecast.** We'd continue using the fixed-persistence gap model without re-estimating or re-specifying it. It has no estimated parameters, the local mean already updates each quarter, and no error crossed the limits. However, since the chart missed the 2021--2022 bias, we'd add a cumulative check on the one-step errors, such as CUSUM, and reconsider the specification if a run of same-sign errors returns.
+
+```{r ag-final-forecast}
+ag_data <- add_local_mean(quarterly_data)
+ag_T <- nrow(ag_data)
+ag_fc <- tibble::tibble(h = c(1, 4, 8)) |>
+  dplyr::mutate(
+    Target = gsub(" ", "", format(ag_data$Quarter[ag_T] + h)),
+    Forecast = sapply(h, function(H) models9[[selected]](quarterly_data, H)),
+    RMSE = sapply(h, function(H) accuracy_results11$RMSE[
+      accuracy_results11$model == selected & accuracy_results11$h == H]),
+    Lower = Forecast - 1.96 * RMSE,
+    Upper = Forecast + 1.96 * RMSE
+  )
+ag_origin <- gsub(" ", "", format(ag_data$Quarter[ag_T]))
+ag_n <- function(x) formatC(x, format = "f", digits = 2)
+```
+
+Using data through `r ag_origin`, the model forecasts annualized inflation of `r ag_n(ag_fc$Forecast[1])`% for `r ag_fc$Target[1]`, `r ag_n(ag_fc$Forecast[2])`% for `r ag_fc$Target[2]`, and `r ag_n(ag_fc$Forecast[3])`% for `r ag_fc$Target[3]` (@tbl-ag-forecast). The approximate 95% intervals use 1.96 times the model's 2000--2019 RMSE at each horizon, so each spans about 11 percentage points. They assume roughly normal, unbiased errors with constant variance, and 2021--2022 shows that this can fail, so the true uncertainty is likely larger in volatile periods.
+
+```{r tbl-ag-forecast}
+#| tbl-cap: "Final forecasts from the selected fixed-persistence gap model. Intervals are the forecast plus or minus 1.96 times the model's 2000--2019 RMSE at that horizon."
+#| tbl-pos: "H"
+ag_fc |>
+  dplyr::transmute(h, Target, Forecast, `2000–2019 RMSE` = RMSE,
+                   `Lower 95%` = Lower, `Upper 95%` = Upper) |>
+  knitr::kable(format = "latex", booktabs = TRUE, digits = 2)
+```
+
+**Overall assessment.** Our results support the paper's caution about forecasting inflation. The benchmark is hard to beat significantly, added complexity doesn't reliably help, and a changing level helps in the gap AR but not clearly in the local-level model. The fixed-persistence gap leads at every horizon and stayed within its limits after 2020, but its lead isn't statistically established and it lagged the 2021--2022 surge. We should therefore treat it as a reasonable choice that needs ongoing monitoring, not a proven improvement over the benchmark.
 
 
 # References
